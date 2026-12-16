@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "beatsync_reactor"
-version = "1.0.0"
+version = "1.1.0"
 name = "BeatSync"
 tagline = "1-Click Audio-to-Keyframe & Beat Reactor for motion designers"
 maintainer = "BeatSync Studio"

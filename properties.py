@@ -3,8 +3,10 @@
 import bpy
 from bpy.props import (
     BoolProperty,
+    CollectionProperty,
     EnumProperty,
     FloatProperty,
+    IntProperty,
     PointerProperty,
     StringProperty,
 )
@@ -37,6 +39,16 @@ AXIS_ENUM_ITEMS: tuple[tuple[str, str, str], ...] = (
     ("X", "X", "Drive only the X axis"),
     ("Y", "Y", "Drive only the Y axis"),
     ("Z", "Z", "Drive only the Z axis"),
+)
+
+CUSTOM_TARGET_SCOPE_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("OBJECT", "Object", "Active object (modifiers, geometry nodes, constraints, transforms, custom props)"),
+    ("OBJECT_DATA", "Object Data", "Active object's data block (Camera, Light, Curve, Text, Mesh)"),
+    ("MATERIAL", "Active Material", "Active material's Shader Node Tree"),
+    ("SHAPE_KEYS", "Shape Keys", "Active object's Shape Keys datablock"),
+    ("WORLD", "World Shader", "Active Scene World's Shader Node Tree"),
+    ("COMPOSITOR", "Compositor", "Active Scene Compositor Node Tree"),
+    ("SCENE", "Scene", "Active Scene datablock"),
 )
 
 
@@ -114,9 +126,137 @@ def _set_obj_target_band(self, value: int) -> None:
     _tag_object_dependents(obj)
 
 
+def _on_link_item_update(self, context: bpy.types.Context) -> None:
+    """Sync live tuning edits on a BeatSyncLinkItem to its driver immediately."""
+    if context is None or getattr(context, "scene", None) is None:
+        return
+    if not getattr(self, "link_id", ""):
+        return
+    from . import reactor_engine
+
+    reactor_engine.sync_universal_link_item(context.scene, self)
+
+
 # ---------------------------------------------------------------------------
 # PropertyGroups
 # ---------------------------------------------------------------------------
+
+class BeatSyncLinkItem(bpy.types.PropertyGroup):
+    """Stores metadata and live-tunable driver controls for any universal BeatSync property link."""
+
+    link_id: StringProperty(
+        name="Link ID",
+        description="Stable internal prefix for controller tuning properties",
+        default="",
+    )
+
+    label: StringProperty(
+        name="Property Label",
+        description="Human-readable label for the linked property",
+        default="",
+    )
+
+    id_type: StringProperty(
+        name="ID Type",
+        default="OBJECT",
+    )
+
+    id_name: StringProperty(
+        name="ID Name",
+        default="",
+    )
+
+    parent_type: StringProperty(
+        name="Parent ID Type",
+        default="",
+    )
+
+    parent_name: StringProperty(
+        name="Parent ID Name",
+        default="",
+    )
+
+    data_path: StringProperty(
+        name="Data Path",
+        description="RNA data path relative to the target datablock",
+        default="",
+    )
+
+    array_index: IntProperty(
+        name="Array Index",
+        description="Array component index (-1 for scalar properties)",
+        default=-1,
+    )
+
+    band: EnumProperty(
+        name="Band",
+        description="Driving audio frequency band for this linked property",
+        items=BAND_ENUM_ITEMS,
+        default="sub_bass",
+        update=_on_link_item_update,
+    )
+
+    base_value: FloatProperty(
+        name="Base Value",
+        description="Pre-link baseline value (editable live and restored on unlink)",
+        default=0.0,
+        precision=4,
+        update=_on_link_item_update,
+    )
+
+    threshold: FloatProperty(
+        name="Threshold (Gate)",
+        description="Minimum normalized audio level (0.0 - 1.0) required to trigger reaction",
+        default=0.25,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        update=_on_link_item_update,
+    )
+
+    sensitivity: FloatProperty(
+        name="Sensitivity",
+        description="Multiplier controlling reaction intensity above the gate threshold",
+        default=1.0,
+        min=-100000.0,
+        max=100000.0,
+        soft_min=-20.0,
+        soft_max=20.0,
+        precision=3,
+        update=_on_link_item_update,
+    )
+
+    min_val: FloatProperty(
+        name="Min",
+        description="Minimum clamped delta applied to the base value",
+        default=0.0,
+        min=-100000.0,
+        max=100000.0,
+        soft_min=-10.0,
+        soft_max=10.0,
+        precision=3,
+        update=_on_link_item_update,
+    )
+
+    max_val: FloatProperty(
+        name="Max Boost",
+        description="Maximum clamped delta applied to the base value",
+        default=1.0,
+        min=-100000.0,
+        max=100000.0,
+        soft_min=0.0,
+        soft_max=25.0,
+        precision=3,
+        update=_on_link_item_update,
+    )
+
+    invert: BoolProperty(
+        name="Invert",
+        description="Subtract the beat reaction from the base value instead of adding it",
+        default=False,
+        update=_on_link_item_update,
+    )
+
 
 class BeatSyncSceneSettings(bpy.types.PropertyGroup):
     """Scene-level audio analyzer settings, band frequency bounds, and target state."""
@@ -255,6 +395,41 @@ class BeatSyncSceneSettings(bpy.types.PropertyGroup):
         default="ALL",
     )
 
+    # Universal Property Linker controls
+    show_custom_path_box: BoolProperty(
+        name="Link by Data Path",
+        description="Paste any Blender RNA data path to drive it with the beat",
+        default=False,
+    )
+
+    custom_target_scope: EnumProperty(
+        name="Target",
+        description="Datablock scope for linking a custom RNA data path",
+        items=CUSTOM_TARGET_SCOPE_ITEMS,
+        default="OBJECT",
+    )
+
+    custom_data_path: StringProperty(
+        name="Data Path",
+        description=(
+            "Any numeric RNA path (tip: right-click any slider in Blender -> Copy Data Path, "
+            "or right-click -> Link to BeatSync directly)"
+        ),
+        default="",
+    )
+
+    custom_array_index: IntProperty(
+        name="Index",
+        description="Component index for vector/color properties (-1 drives all components)",
+        default=-1,
+        min=-1,
+        max=16,
+    )
+
+    custom_links: CollectionProperty(type=BeatSyncLinkItem)
+    active_link_index: IntProperty(name="Active Universal Link", default=0, min=0)
+    next_link_seq: IntProperty(name="Next Link ID Sequence", default=1, min=1)
+
     # Read-only status metadata
     is_baked: BoolProperty(
         name="Audio Baked",
@@ -330,6 +505,7 @@ class BeatSyncObjectSettings(bpy.types.PropertyGroup):
 
 
 CLASSES = (
+    BeatSyncLinkItem,
     BeatSyncSceneSettings,
     BeatSyncObjectSettings,
 )

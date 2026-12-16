@@ -1,9 +1,14 @@
-"""Artist-friendly 3D Viewport N-Panel UI and live VU meters for BeatSync."""
+"""Artist-friendly 3D Viewport N-Panel UI, universal right-click menu, and live VU meters."""
 
 import bpy
 from bpy.app.handlers import persistent
 
-from . import audio_engine, properties, reactor_engine
+from . import audio_engine, compat, properties, reactor_engine
+
+
+_BAND_SHORT_LABELS: dict[str, str] = {
+    band_id: label for band_id, label, _dl, _dh, _desc in properties.BAND_DEFINITIONS
+}
 
 
 # ---------------------------------------------------------------------------
@@ -30,6 +35,92 @@ def _on_frame_change_redraw(scene: bpy.types.Scene, _depsgraph=None) -> None:
             for region in area.regions:
                 if region.type == "UI":
                     region.tag_redraw()
+
+
+# ---------------------------------------------------------------------------
+# Universal Right-Click Property Context Menu (Any Slider/Field in Blender)
+# ---------------------------------------------------------------------------
+
+class BEATSYNC_MT_button_context_menu(bpy.types.Menu):
+    """BeatSync submenu injected into Blender's right-click property context menu"""
+
+    bl_idname = "BEATSYNC_MT_button_context_menu"
+    bl_label = "BeatSync"
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        scene = getattr(context, "scene", None)
+        ctrl = audio_engine.get_controller(scene) if scene is not None else None
+        resolved = compat.resolve_context_property(context)
+
+        if ctrl is None:
+            row = layout.row()
+            row.enabled = False
+            row.label(text="Bake audio in BeatSync panel first", icon="INFO")
+            return
+
+        if resolved is None:
+            row = layout.row()
+            row.enabled = False
+            row.label(text="Property is not numeric / drivable", icon="INFO")
+            return
+
+        for band_id, label, _dl, _dh, _desc in properties.BAND_DEFINITIONS:
+            op = layout.operator(
+                "beatsync.link_context_property",
+                text=f"Link to {label}",
+                icon="LINKED",
+            )
+            op.band = band_id
+
+        id_block, data_path, array_index, _disp = resolved
+        if reactor_engine.is_property_linked(scene, id_block, data_path, array_index):
+            layout.separator()
+            layout.operator(
+                "beatsync.unlink_context_property",
+                text="Unlink from BeatSync",
+                icon="UNLINKED",
+            )
+
+
+def _draw_button_context_menu(self, context: bpy.types.Context) -> None:
+    """Append the BeatSync submenu whenever right-clicking any drivable numeric property."""
+    if compat.resolve_context_property(context) is None:
+        return
+    layout = self.layout
+    layout.separator()
+    layout.menu("BEATSYNC_MT_button_context_menu", text="BeatSync", icon="SOUND")
+
+
+# ---------------------------------------------------------------------------
+# Universal Linked Properties UIList
+# ---------------------------------------------------------------------------
+
+class BEATSYNC_UL_custom_links(bpy.types.UIList):
+    """Scrollable list of all universal BeatSync property links in the active scene"""
+
+    bl_idname = "BEATSYNC_UL_custom_links"
+
+    def draw_item(
+        self,
+        context,
+        layout,
+        data,
+        item,
+        icon,
+        active_data,
+        active_propname,
+        index=0,
+    ):
+        if self.layout_type in {"DEFAULT", "COMPACT"}:
+            row = layout.row(align=True)
+            band_tag = _BAND_SHORT_LABELS.get(item.band, item.band)
+            row.label(text=f"[{band_tag}] {item.label}", icon="DRIVER")
+            op = row.operator("beatsync.unlink_custom_link", text="", icon="X", emboss=False)
+            op.index = index
+        elif self.layout_type == "GRID":
+            layout.alignment = "CENTER"
+            layout.label(text=item.label, icon="DRIVER")
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +206,7 @@ class BEATSYNC_PT_main_panel(bpy.types.Panel):
             info_col.label(text="Pick a track & click Analyze.")
 
         # ===================================================================
-        # 3. 1-Click Reactor Links
+        # 3. 1-Click Reactor Links & Universal Property Linker
         # ===================================================================
         box_links = layout.box()
         box_links.label(text="3. 1-Click Reactor Links", icon="LINKED")
@@ -145,11 +236,32 @@ class BEATSYNC_PT_main_panel(bpy.types.Panel):
         em_row = box_links.row(align=True)
         em_row.operator("beatsync.link_emission", text="Emission Pulse", icon="SHADING_RENDERED")
 
+        # Universal Property Linker (Modifiers, GeoNodes, Shape Keys, Shaders, Camera, World, etc.)
+        box_links.separator(factor=0.5)
+        pick_row = box_links.row(align=True)
+        pick_row.scale_y = 1.2
+        pick_row.operator("beatsync.pick_property", text="Link Any Property...", icon="VIEWZOOM")
+
+        tip_row = box_links.row()
+        tip_row.label(text="Tip: Right-click any slider > BeatSync", icon="MOUSE_RMB")
+
+        path_toggle = box_links.row()
+        path_icon = "DISCLOSURE_TRI_DOWN" if bs.show_custom_path_box else "DISCLOSURE_TRI_RIGHT"
+        path_toggle.prop(bs, "show_custom_path_box", icon=path_icon, emboss=False)
+
+        if bs.show_custom_path_box:
+            path_col = box_links.column(align=True)
+            path_col.prop(bs, "custom_target_scope", text="Target")
+            path_col.prop(bs, "custom_data_path", text="Path")
+            path_row = path_col.row(align=True)
+            path_row.prop(bs, "custom_array_index", text="Index")
+            path_row.operator("beatsync.link_custom_property", text="Link Path", icon="DRIVER")
+
         # ===================================================================
-        # 4. Active Object Tuning & Presets
+        # 4. Active Object Tuning, Universal Links & Presets
         # ===================================================================
         box_tune = layout.box()
-        box_tune.label(text="4. Active Object Tuning & Presets", icon="PREFERENCES")
+        box_tune.label(text="4. Tuning & Presets", icon="PREFERENCES")
 
         if active_obj is not None and reactor_engine.is_object_linked(active_obj):
             channels = reactor_engine.get_linked_channel_labels(active_obj)
@@ -167,12 +279,44 @@ class BEATSYNC_PT_main_panel(bpy.types.Panel):
 
             obj_col.separator(factor=0.4)
             obj_col.operator("beatsync.unlink_object", text="Unlink Selected", icon="UNLINKED")
-        else:
+        elif len(bs.custom_links) == 0:
             hint_col = box_tune.column(align=True)
             if active_obj is not None:
                 hint_col.label(text=f"Selected: {active_obj.name} (not linked)", icon="INFO")
             else:
                 hint_col.label(text="Select a linked object to live-tune.", icon="INFO")
+
+        # Universal Property Links List & Per-Link Live Tuning
+        if len(bs.custom_links) > 0:
+            box_tune.separator(factor=0.5)
+            uni_col = box_tune.column(align=True)
+            uni_col.label(text=f"Linked Properties ({len(bs.custom_links)})", icon="DRIVER")
+            uni_col.template_list(
+                "BEATSYNC_UL_custom_links",
+                "",
+                bs,
+                "custom_links",
+                bs,
+                "active_link_index",
+                rows=min(4, max(2, len(bs.custom_links))),
+            )
+
+            idx = bs.active_link_index
+            if 0 <= idx < len(bs.custom_links):
+                link_item = bs.custom_links[idx]
+                tune_sub = uni_col.box()
+                tcol = tune_sub.column(align=True)
+                tcol.prop(link_item, "band", text="Band")
+                tcol.prop(link_item, "base_value", text="Base")
+                tcol.prop(link_item, "threshold", text="Threshold (Gate)", slider=True)
+                tcol.prop(link_item, "sensitivity", text="Sensitivity")
+                b_row = tcol.row(align=True)
+                b_row.prop(link_item, "min_val", text="Min")
+                b_row.prop(link_item, "max_val", text="Max Boost")
+                inv_row = tcol.row(align=True)
+                inv_row.prop(link_item, "invert", text="Invert Direction")
+                op_un = inv_row.operator("beatsync.unlink_custom_link", text="Unlink", icon="UNLINKED")
+                op_un.index = idx
 
         # Quick Presets
         box_tune.separator(factor=0.6)
@@ -234,6 +378,8 @@ class BEATSYNC_PT_main_panel(bpy.types.Panel):
 
 
 CLASSES = (
+    BEATSYNC_MT_button_context_menu,
+    BEATSYNC_UL_custom_links,
     BEATSYNC_PT_main_panel,
 )
 
@@ -243,9 +389,16 @@ def register() -> None:
         bpy.utils.register_class(cls)
     if _on_frame_change_redraw not in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.append(_on_frame_change_redraw)
+    if hasattr(bpy.types, "UI_MT_button_context_menu"):
+        bpy.types.UI_MT_button_context_menu.append(_draw_button_context_menu)
 
 
 def unregister() -> None:
+    if hasattr(bpy.types, "UI_MT_button_context_menu"):
+        try:
+            bpy.types.UI_MT_button_context_menu.remove(_draw_button_context_menu)
+        except ValueError:
+            pass
     if _on_frame_change_redraw in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.remove(_on_frame_change_redraw)
     for cls in reversed(CLASSES):

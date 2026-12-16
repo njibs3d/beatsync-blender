@@ -759,3 +759,341 @@ def sync_audio_to_sequencer(scene: bpy.types.Scene, filepath: str):
             pass
 
     return sound_strip
+
+
+# ---------------------------------------------------------------------------
+# Universal Property & ID Datablock Helpers (Blender 4.2 - 5.0+)
+# ---------------------------------------------------------------------------
+
+_ID_COLLECTION_MAP: tuple[tuple[str, str], ...] = (
+    ("OBJECT", "objects"),
+    ("MATERIAL", "materials"),
+    ("LIGHT", "lights"),
+    ("CAMERA", "cameras"),
+    ("MESH", "meshes"),
+    ("CURVE", "curves"),
+    ("KEY", "shape_keys"),
+    ("WORLD", "worlds"),
+    ("SCENE", "scenes"),
+    ("NODETREE", "node_groups"),
+    ("ARMATURE", "armatures"),
+    ("COLLECTION", "collections"),
+    ("SPEAKER", "speakers"),
+    ("VOLUME", "volumes"),
+    ("CURVES", "hair_curves"),
+    ("POINTCLOUD", "pointclouds"),
+    ("GREASEPENCIL", "grease_pencils"),
+    ("TEXTURE", "textures"),
+    ("LIGHT_PROBE", "lightprobes"),
+    ("META", "metaballs"),
+    ("LATTICE", "lattices"),
+)
+
+
+def get_scene_compositor_node_tree(scene: bpy.types.Scene | None):
+    """Return the active compositor node tree on Blender 4.2 - 4.5 and 5.0+."""
+    if scene is None:
+        return None
+    # Blender 5.0+ moved compositing tree to scene.compositing_node_group
+    if hasattr(scene, "compositing_node_group"):
+        group = getattr(scene, "compositing_node_group", None)
+        if group is not None:
+            return group
+    if getattr(scene, "use_nodes", False):
+        return getattr(scene, "node_tree", None)
+    return None
+
+
+def serialize_id_ref(id_block: bpy.types.ID | None) -> tuple[str, str, str, str]:
+    """Serialize any Blender ``ID`` (including embedded NodeTrees) into a stable 4-tuple.
+
+    Returns ``(id_type, id_name, parent_type, parent_name)``.
+    """
+    if id_block is None:
+        return ("", "", "", "")
+
+    id_name = getattr(id_block, "name", "")
+
+    # 1. Check embedded NodeTrees first (Material, World, Light, Scene Compositor)
+    for mat in getattr(bpy.data, "materials", ()):
+        if getattr(mat, "node_tree", None) is id_block:
+            return ("NODETREE", id_name, "MATERIAL", mat.name)
+
+    for world in getattr(bpy.data, "worlds", ()):
+        if getattr(world, "node_tree", None) is id_block:
+            return ("NODETREE", id_name, "WORLD", world.name)
+
+    for light in getattr(bpy.data, "lights", ()):
+        if getattr(light, "node_tree", None) is id_block:
+            return ("NODETREE", id_name, "LIGHT", light.name)
+
+    for scene in getattr(bpy.data, "scenes", ()):
+        if get_scene_compositor_node_tree(scene) is id_block:
+            return ("NODETREE", id_name, "SCENE", scene.name)
+
+    # 2. Match against top-level bpy.data collections
+    for id_type, attr_name in _ID_COLLECTION_MAP:
+        col = getattr(bpy.data, attr_name, None)
+        if col is None:
+            continue
+        candidate = col.get(id_name) if hasattr(col, "get") else None
+        if candidate is id_block:
+            return (id_type, id_name, "", "")
+
+    # 3. Fallback to RNA id_type if exposed
+    rna_id_type = getattr(id_block, "id_type", "") or "OBJECT"
+    return (str(rna_id_type), id_name, "", "")
+
+
+def resolve_id_ref(
+    id_type: str,
+    id_name: str,
+    parent_type: str = "",
+    parent_name: str = "",
+):
+    """Resolve a 4-tuple created by ``serialize_id_ref`` back to its live Blender ``ID``."""
+    if parent_type and parent_name:
+        if parent_type == "MATERIAL":
+            mat = bpy.data.materials.get(parent_name)
+            return getattr(mat, "node_tree", None) if mat is not None else None
+        if parent_type == "WORLD":
+            world = bpy.data.worlds.get(parent_name)
+            return getattr(world, "node_tree", None) if world is not None else None
+        if parent_type == "LIGHT":
+            light = bpy.data.lights.get(parent_name)
+            return getattr(light, "node_tree", None) if light is not None else None
+        if parent_type == "SCENE":
+            scene = bpy.data.scenes.get(parent_name)
+            return get_scene_compositor_node_tree(scene) if scene is not None else None
+
+    for mapped_type, attr_name in _ID_COLLECTION_MAP:
+        if mapped_type == id_type:
+            col = getattr(bpy.data, attr_name, None)
+            if col is not None and hasattr(col, "get"):
+                return col.get(id_name)
+    return None
+
+
+def _is_numeric_scalar(val: Any) -> bool:
+    """Return ``True`` for drivable scalar values (float, int, bool)."""
+    return isinstance(val, (int, float, bool))
+
+
+def _is_numeric_array(val: Any) -> bool:
+    """Return ``True`` for drivable numeric arrays/vectors/colors (not str/bytes)."""
+    if isinstance(val, (str, bytes, bytearray, dict)):
+        return False
+    try:
+        seq = list(val)
+    except TypeError:
+        return False
+    return len(seq) > 0 and all(_is_numeric_scalar(item) for item in seq)
+
+
+def inspect_drivable_property(
+    id_block: bpy.types.ID,
+    data_path: str,
+    array_index: int = -1,
+) -> tuple[bool, list[int], list[float], str]:
+    """Inspect whether ``(id_block, data_path, array_index)`` is a drivable numeric property.
+
+    Returns ``(is_drivable, indices_list, current_values_list, value_kind)``, where:
+    - ``indices_list`` is ``[-1]`` for scalar properties or ``[idx]`` / ``[0, 1, ...]`` for arrays.
+    - ``value_kind`` is one of ``"BOOL"``, ``"INT"``, ``"FLOAT"``, or ``"INVALID"``.
+    """
+    if id_block is None or not data_path or not hasattr(id_block, "driver_add"):
+        return False, [], [], "INVALID"
+
+    try:
+        val = id_block.path_resolve(data_path)
+    except Exception:
+        return False, [], [], "INVALID"
+
+    if _is_numeric_scalar(val):
+        kind = "BOOL" if isinstance(val, bool) else ("INT" if isinstance(val, int) else "FLOAT")
+        return True, [-1], [float(val)], kind
+
+    if _is_numeric_array(val):
+        seq = list(val)
+        n = len(seq)
+        first = seq[0]
+        kind = "BOOL" if isinstance(first, bool) else ("INT" if isinstance(first, int) else "FLOAT")
+        if 0 <= array_index < n:
+            return True, [int(array_index)], [float(seq[array_index])], kind
+        # For RGBA colors when right-clicking the whole swatch, drive RGB (keep Alpha intact)
+        count = 3 if n == 4 else n
+        indices = list(range(count))
+        values = [float(seq[i]) for i in indices]
+        return True, indices, values, kind
+
+    return False, [], [], "INVALID"
+
+
+def read_property_value(
+    id_block: bpy.types.ID,
+    data_path: str,
+    array_index: int = -1,
+) -> float | None:
+    """Safely read the current float value of ``(id_block, data_path, array_index)``."""
+    try:
+        val = id_block.path_resolve(data_path)
+    except Exception:
+        return None
+    if _is_numeric_scalar(val):
+        return float(val)
+    if _is_numeric_array(val) and 0 <= array_index < len(val):
+        return float(val[array_index])
+    return None
+
+
+def _split_parent_and_leaf(data_path: str) -> tuple[str, str, bool]:
+    """Split an RNA path into ``(parent_path, leaf_key, is_subscript)``."""
+    path = data_path.strip()
+    if path.endswith("]"):
+        bracket_idx = path.rfind("[")
+        if bracket_idx >= 0:
+            parent = path[:bracket_idx].rstrip(".")
+            raw_key = path[bracket_idx + 1 : -1].strip()
+            if (raw_key.startswith('"') and raw_key.endswith('"')) or (
+                raw_key.startswith("'") and raw_key.endswith("'")
+            ):
+                raw_key = raw_key[1:-1]
+            return parent, raw_key, True
+
+    dot_idx = path.rfind(".")
+    if dot_idx >= 0:
+        return path[:dot_idx], path[dot_idx + 1 :], False
+    return "", path, False
+
+
+def write_property_value(
+    id_block: bpy.types.ID,
+    data_path: str,
+    array_index: int,
+    value: float,
+) -> bool:
+    """Safely restore a numeric value onto ``(id_block, data_path, array_index)``."""
+    if id_block is None or not data_path:
+        return False
+
+    try:
+        current = id_block.path_resolve(data_path)
+    except Exception:
+        return False
+
+    if _is_numeric_array(current):
+        if 0 <= array_index < len(current):
+            elem = current[array_index]
+            cast_val: Any = bool(round(value)) if isinstance(elem, bool) else (
+                int(round(value)) if isinstance(elem, int) else float(value)
+            )
+            try:
+                current[array_index] = cast_val
+                return True
+            except Exception:
+                return False
+        return False
+
+    cast_val = bool(round(value)) if isinstance(current, bool) else (
+        int(round(value)) if isinstance(current, int) else float(value)
+    )
+
+    parent_path, leaf, is_subscript = _split_parent_and_leaf(data_path)
+    try:
+        container = id_block.path_resolve(parent_path) if parent_path else id_block
+        if is_subscript:
+            container[leaf] = cast_val
+        else:
+            setattr(container, leaf, cast_val)
+        return True
+    except Exception:
+        return False
+
+
+def resolve_context_property(
+    context: bpy.types.Context,
+) -> tuple[bpy.types.ID, str, int, str] | None:
+    """Resolve the UI property under the cursor / right-click menu on Blender 4.2 - 5.0+.
+
+    Handles both:
+    - ``context.property`` (Blender 4.0 - 5.0+, accounting for 4.2-4.3 nested struct
+      owners vs. 4.4-5.0+ ID-level full data paths)
+    - ``context.button_pointer`` + ``context.button_prop`` fallback.
+
+    Returns ``(id_block, data_path, array_index, display_label)`` or ``None``.
+    """
+    if context is None:
+        return None
+
+    # 1. Preferred Blender 4.2 - 5.0+ API: context.property -> (owner, path, index)
+    prop_info = getattr(context, "property", None)
+    if prop_info is not None and len(prop_info) >= 3:
+        owner, raw_path, raw_index = prop_info[0], prop_info[1], prop_info[2]
+        if owner is not None and raw_path:
+            id_block = getattr(owner, "id_data", None)
+            if id_block is None:
+                id_block = owner
+            array_index = int(raw_index) if raw_index is not None else -1
+
+            if owner is id_block:
+                full_path = str(raw_path)
+            else:
+                full_path = str(raw_path)
+                # Try resolving directly on id_block first (Blender 4.4+ full path)
+                resolved_direct = False
+                if hasattr(id_block, "path_resolve"):
+                    try:
+                        id_block.path_resolve(full_path)
+                        resolved_direct = True
+                    except Exception:
+                        resolved_direct = False
+
+                if not resolved_direct and hasattr(owner, "path_from_id"):
+                    try:
+                        if full_path.startswith("["):
+                            prefix = owner.path_from_id()
+                            full_path = f"{prefix}{full_path}" if prefix else full_path
+                        else:
+                            full_path = owner.path_from_id(full_path)
+                    except Exception:
+                        try:
+                            prefix = owner.path_from_id()
+                            if prefix:
+                                full_path = f"{prefix}.{full_path}"
+                        except Exception:
+                            pass
+
+            ok, _indices, _vals, _kind = inspect_drivable_property(id_block, full_path, array_index)
+            if ok:
+                owner_name = getattr(id_block, "name", type(id_block).__name__)
+                label = f"{owner_name} > {full_path}"
+                return (id_block, full_path, array_index, label)
+
+    # 2. Fallback: context.button_pointer + context.button_prop
+    btn_ptr = getattr(context, "button_pointer", None)
+    btn_prop = getattr(context, "button_prop", None)
+    if btn_ptr is not None and btn_prop is not None:
+        prop_id = getattr(btn_prop, "identifier", "")
+        if prop_id:
+            id_block = getattr(btn_ptr, "id_data", None)
+            if id_block is None:
+                id_block = btn_ptr
+            if btn_ptr is id_block:
+                full_path = prop_id
+            elif hasattr(btn_ptr, "path_from_id"):
+                try:
+                    full_path = btn_ptr.path_from_id(prop_id)
+                except Exception:
+                    full_path = prop_id
+            else:
+                full_path = prop_id
+
+            ok, _indices, _vals, _kind = inspect_drivable_property(id_block, full_path, -1)
+            if ok:
+                owner_name = getattr(id_block, "name", type(id_block).__name__)
+                prop_name = getattr(btn_prop, "name", prop_id) or prop_id
+                label = f"{owner_name} > {prop_name}"
+                return (id_block, full_path, -1, label)
+
+    return None
+

@@ -289,7 +289,11 @@ class BEATSYNC_OT_reset_all(bpy.types.Operator):
         if context is None or context.scene is None:
             return False
         scene = context.scene
-        if scene.beatsync.is_baked or get_controller(scene) is not None:
+        if (
+            scene.beatsync.is_baked
+            or len(scene.beatsync.custom_links) > 0
+            or get_controller(scene) is not None
+        ):
             return True
         from . import reactor_engine
 
@@ -313,6 +317,9 @@ class BEATSYNC_OT_reset_all(bpy.types.Operator):
 
         scene = context.scene
         unlinked_count = 0
+
+        # Unlink all universal property links first (restores baselines across all datablocks)
+        unlinked_universal = reactor_engine.unlink_all_universal_links(scene)
 
         for obj in list(bpy.data.objects):
             if obj.name == properties.CONTROLLER_NAME:
@@ -343,7 +350,10 @@ class BEATSYNC_OT_reset_all(bpy.types.Operator):
         scene.frame_set(scene.frame_current)
         self.report(
             {"INFO"},
-            f"BeatSync reset complete ({unlinked_count} object(s) restored).",
+            (
+                f"BeatSync reset complete "
+                f"({unlinked_count} object(s), {unlinked_universal} universal link(s) restored)."
+            ),
         )
         return {"FINISHED"}
 
