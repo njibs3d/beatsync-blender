@@ -1,0 +1,33 @@
+schema_version = "1.0.0"
+
+id = "beatsync_reactor"
+version = "1.0.0"
+name = "BeatSync"
+tagline = "1-Click Audio-to-Keyframe & Beat Reactor for motion designers"
+maintainer = "BeatSync Studio"
+type = "add-on"
+
+# Minimum Blender 4.2 LTS; intentionally omitting blender_version_max
+# so the extension installs cleanly on Blender 4.2, 4.3, 4.4, 4.5, and 5.0+.
+blender_version_min = "4.2.0"
+
+license = [
+    "SPDX:GPL-3.0-or-later",
+]
+
+tags = [
+    "Animation",
+    "3D View",
+    "Sequencer",
+]
+
+[permissions]
+files = "Load audio files (.mp3, .wav, .ogg, .flac) from disk for frequency baking and Video Sequencer playback sync"
+
+[build]
+paths_exclude_pattern = [
+    "__pycache__/",
+    "*.pyc",
+    ".DS_Store",
+    ".git/",
+]
