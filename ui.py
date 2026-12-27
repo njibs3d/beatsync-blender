@@ -147,7 +147,7 @@ class BEATSYNC_PT_main_panel(bpy.types.Panel):
             active_obj = None
 
         # ===================================================================
-        # 1. Audio Track & Analyzer
+        # 1. Audio Track & Sequencer Setup
         # ===================================================================
         box_audio = layout.box()
         header = box_audio.row()
@@ -155,15 +155,63 @@ class BEATSYNC_PT_main_panel(bpy.types.Panel):
 
         col = box_audio.column(align=True)
         col.prop(bs, "audio_filepath", text="")
-        col.prop(bs, "sync_to_sequencer")
 
-        col.separator(factor=0.5)
-        btn_row = col.row()
+        opt_row = col.row(align=True)
+        opt_row.prop(bs, "sync_to_sequencer")
+        opt_row.prop(bs, "match_frame_range", text="Match End")
+
+        col.separator(factor=0.4)
+        seq_row = col.row(align=True)
+        seq_row.operator(
+            "beatsync.setup_sequencer_audio",
+            text="Setup in Sequencer",
+            icon="SEQUENCE",
+        )
+        seq_row.operator("beatsync.match_frame_range", text="", icon="PREVIEW_RANGE")
+        seq_row.operator("beatsync.remove_sequencer_audio", text="", icon="X")
+
+        active_strip = compat.find_beatsync_audio_strip(scene)
+        if active_strip is not None:
+            ch = getattr(active_strip, "channel", 1)
+            f_start = int(getattr(active_strip, "frame_start", scene.frame_start))
+            f_end_raw = getattr(active_strip, "frame_final_end", None)
+            if f_end_raw is not None:
+                f_end = max(f_start, int(round(f_end_raw)) - 1)
+                seq_status = f"Sequencer: Ch {ch} (Frames {f_start}-{f_end})"
+            else:
+                seq_status = f"Sequencer: Ch {ch} (Active)"
+            col.label(text=seq_status, icon="SPEAKER")
+
+            vol_row = col.row(align=True)
+            vol_row.prop(bs, "sequencer_volume", text="Volume", slider=True)
+            if hasattr(scene, "use_audio"):
+                vol_row.prop(scene, "use_audio", text="Mute", toggle=True)
+
+        # Collapsible Sequencer options
+        seq_toggle = box_audio.row()
+        seq_tri = "DISCLOSURE_TRI_DOWN" if bs.show_sequencer_options else "DISCLOSURE_TRI_RIGHT"
+        seq_toggle.prop(bs, "show_sequencer_options", icon=seq_tri, emboss=False)
+
+        if bs.show_sequencer_options:
+            sopt = box_audio.column(align=True)
+            sopt.prop(bs, "sequencer_channel")
+            srow = sopt.row(align=True)
+            srow.prop(bs, "sequencer_use_custom_start", text="Custom Start")
+            sub_start = srow.row(align=True)
+            sub_start.enabled = bs.sequencer_use_custom_start
+            sub_start.prop(bs, "sequencer_start_frame", text="")
+            sopt.prop(bs, "sequencer_show_waveform")
+            sopt.prop(bs, "sequencer_use_cache")
+            sopt.prop(bs, "sequencer_configure_render_audio")
+
+        box_audio.separator(factor=0.4)
+        bake_col = box_audio.column(align=True)
+        btn_row = bake_col.row()
         btn_row.scale_y = 1.4
         btn_row.operator("beatsync.analyze_audio", text="Analyze & Bake Beats", icon="PLAY")
 
-        col.separator(factor=0.5)
-        col.prop(bs, "smoothing", slider=True)
+        bake_col.separator(factor=0.4)
+        bake_col.prop(bs, "smoothing", slider=True)
 
         if bs.is_baked and bs.last_baked_file:
             status_row = box_audio.row()

@@ -148,9 +148,171 @@ def _get_band_hz_range(bs: properties.BeatSyncSceneSettings, band_id: str) -> tu
     return low, high
 
 
+def setup_sequencer_from_settings(scene: bpy.types.Scene, filepath: str):
+    """Validate ``filepath`` and automatically configure it in the Video Sequencer."""
+    abs_path = bpy.path.abspath(filepath)
+    if not abs_path or not os.path.isfile(abs_path):
+        raise FileNotFoundError(f"Audio file not found: {abs_path or filepath}")
+
+    ext = os.path.splitext(abs_path)[1].lower()
+    if ext not in properties.SUPPORTED_AUDIO_EXTENSIONS:
+        supported = ", ".join(sorted(properties.SUPPORTED_AUDIO_EXTENSIONS))
+        raise ValueError(f"Unsupported audio format '{ext}'. Supported: {supported}")
+
+    bs = scene.beatsync
+    start_frame = int(bs.sequencer_start_frame) if bs.sequencer_use_custom_start else int(scene.frame_start)
+    return compat.sync_audio_to_sequencer(
+        scene,
+        abs_path,
+        frame_start=start_frame,
+        channel=int(bs.sequencer_channel),
+        volume=float(bs.sequencer_volume),
+        show_waveform=bool(bs.sequencer_show_waveform),
+        use_memory_cache=bool(bs.sequencer_use_cache),
+        match_frame_range=bool(bs.match_frame_range),
+        configure_render_audio=bool(bs.sequencer_configure_render_audio),
+    )
+
+
+def _set_audio_filepath_silently(bs, raw_path: str) -> None:
+    """Update ``bs.audio_filepath`` without re-triggering the auto-setup update hook."""
+    if bs.audio_filepath == raw_path:
+        return
+    prev = properties._SUPPRESS_AUTO_SEQ_SYNC
+    properties._SUPPRESS_AUTO_SEQ_SYNC = True
+    try:
+        bs.audio_filepath = raw_path
+    finally:
+        properties._SUPPRESS_AUTO_SEQ_SYNC = prev
+
+
 # ---------------------------------------------------------------------------
 # Operators
 # ---------------------------------------------------------------------------
+
+class BEATSYNC_OT_setup_sequencer_audio(bpy.types.Operator):
+    """Automatically load and configure the audio track in the Video Sequencer"""
+
+    bl_idname = "beatsync.setup_sequencer_audio"
+    bl_label = "Auto-Setup Audio in Sequencer"
+    bl_description = (
+        "Create the Video Sequencer if needed, place the audio strip with waveform & RAM cache, "
+        "unmute audio, enable scrubbing + AV-Sync, and optionally match timeline duration"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    filepath: StringProperty(
+        name="Audio File",
+        description="Path to an .mp3, .wav, .ogg, or .flac audio file",
+        default="",
+        subtype="FILE_PATH",
+    )
+
+    filter_glob: StringProperty(
+        default="*.mp3;*.wav;*.ogg;*.flac",
+        options={"HIDDEN"},
+    )
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return context is not None and context.scene is not None
+
+    def invoke(self, context: bpy.types.Context, event: bpy.types.Event):
+        bs = context.scene.beatsync
+        candidate = self.filepath or bs.audio_filepath
+        if not candidate:
+            context.window_manager.fileselect_add(self)
+            return {"RUNNING_MODAL"}
+        self.filepath = candidate
+        return self.execute(context)
+
+    def execute(self, context: bpy.types.Context):
+        scene = context.scene
+        bs = scene.beatsync
+
+        raw_path = self.filepath.strip() or bs.audio_filepath.strip()
+        if not raw_path:
+            self.report({"ERROR"}, "Please select an audio file (.mp3, .wav, .ogg, .flac) first.")
+            return {"CANCELLED"}
+
+        _set_audio_filepath_silently(bs, raw_path)
+
+        try:
+            strip = setup_sequencer_from_settings(scene, raw_path)
+        except Exception as exc:
+            self.report({"ERROR"}, f"Sequencer audio setup failed: {exc}")
+            return {"CANCELLED"}
+
+        ch = getattr(strip, "channel", 1)
+        f_start = int(getattr(strip, "frame_start", scene.frame_start))
+        f_end_raw = getattr(strip, "frame_final_end", None)
+        if f_end_raw is not None:
+            f_end = max(f_start, int(round(f_end_raw)) - 1)
+            msg = (
+                f"Sequencer ready: '{os.path.basename(bpy.path.abspath(raw_path))}' "
+                f"on Ch {ch} (Frames {f_start}-{f_end})."
+            )
+        else:
+            msg = f"Sequencer ready: '{os.path.basename(bpy.path.abspath(raw_path))}' on Ch {ch}."
+
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class BEATSYNC_OT_match_frame_range(bpy.types.Operator):
+    """Match the scene's End Frame to the synced BeatSync_Audio strip duration"""
+
+    bl_idname = "beatsync.match_frame_range"
+    bl_label = "Match Timeline to Audio"
+    bl_description = "Set the scene End Frame to match the full length of the BeatSync_Audio strip"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        if context is None or context.scene is None:
+            return False
+        return compat.find_beatsync_audio_strip(context.scene) is not None
+
+    def execute(self, context: bpy.types.Context):
+        scene = context.scene
+        strip = compat.find_beatsync_audio_strip(scene)
+        if strip is None:
+            self.report({"WARNING"}, "No BeatSync_Audio strip found in the Video Sequencer.")
+            return {"CANCELLED"}
+
+        final_end = getattr(strip, "frame_final_end", None)
+        if final_end is None:
+            self.report({"WARNING"}, "Could not determine audio strip end frame.")
+            return {"CANCELLED"}
+
+        end_frame = max(int(scene.frame_start), int(round(final_end)) - 1)
+        scene.frame_end = end_frame
+        self.report({"INFO"}, f"Scene End Frame matched to audio ({scene.frame_start}-{end_frame}).")
+        return {"FINISHED"}
+
+
+class BEATSYNC_OT_remove_sequencer_audio(bpy.types.Operator):
+    """Remove the BeatSync_Audio strip from the Video Sequencer"""
+
+    bl_idname = "beatsync.remove_sequencer_audio"
+    bl_label = "Remove Sequencer Audio"
+    bl_description = "Remove the BeatSync_Audio strip from the Video Sequencer without deleting baked F-Curves"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        if context is None or context.scene is None:
+            return False
+        return compat.find_beatsync_audio_strip(context.scene) is not None
+
+    def execute(self, context: bpy.types.Context):
+        removed = compat.remove_beatsync_audio_strip(context.scene)
+        if removed == 0:
+            self.report({"WARNING"}, "No BeatSync_Audio strip found to remove.")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Removed {removed} BeatSync audio strip(s) from the Video Sequencer.")
+        return {"FINISHED"}
+
 
 class BEATSYNC_OT_analyze_audio(bpy.types.Operator):
     """Analyze an audio track into 4 normalized 0.0-1.0 frequency-band F-Curves"""
@@ -208,9 +370,8 @@ class BEATSYNC_OT_analyze_audio(bpy.types.Operator):
             self.report({"ERROR"}, f"Unsupported audio format '{ext}'. Supported: {supported}")
             return {"CANCELLED"}
 
-        # Keep scene property in sync when operator is called with an explicit filepath
-        if bs.audio_filepath != raw_path:
-            bs.audio_filepath = raw_path
+        # Keep scene property in sync without triggering duplicate VSE setup
+        _set_audio_filepath_silently(bs, raw_path)
 
         ctrl = get_or_create_controller(context)
         attack = float(bs.attack)
@@ -252,10 +413,10 @@ class BEATSYNC_OT_analyze_audio(bpy.types.Operator):
                 silent_bands.append(label)
             baked_bands += 1
 
-        # Optional Video Sequencer playback & scrubbing sync
+        # Optional automatic Video Sequencer setup (strip, waveform, cache, scrubbing, frame_end)
         if bs.sync_to_sequencer:
             try:
-                compat.sync_audio_to_sequencer(scene, abs_path)
+                setup_sequencer_from_settings(scene, abs_path)
             except Exception as exc:
                 self.report({"WARNING"}, f"Bands baked, but VSE sync failed: {exc}")
 
@@ -299,14 +460,8 @@ class BEATSYNC_OT_reset_all(bpy.types.Operator):
 
         if any(reactor_engine.is_object_linked(obj) for obj in scene.objects):
             return True
-        seq_editor = getattr(scene, "sequence_editor", None)
-        if seq_editor is not None:
-            strips = compat.get_sequencer_strips(seq_editor)
-            if strips is not None and any(
-                s.name == compat.AUDIO_STRIP_NAME or s.name.startswith(f"{compat.AUDIO_STRIP_NAME}.")
-                for s in strips
-            ):
-                return True
+        if compat.find_beatsync_audio_strip(scene) is not None:
+            return True
         return False
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event):
@@ -359,6 +514,9 @@ class BEATSYNC_OT_reset_all(bpy.types.Operator):
 
 
 CLASSES = (
+    BEATSYNC_OT_setup_sequencer_audio,
+    BEATSYNC_OT_match_frame_range,
+    BEATSYNC_OT_remove_sequencer_audio,
     BEATSYNC_OT_analyze_audio,
     BEATSYNC_OT_reset_all,
 )

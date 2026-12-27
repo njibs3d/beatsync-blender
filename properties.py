@@ -56,6 +56,9 @@ CUSTOM_TARGET_SCOPE_ITEMS: tuple[tuple[str, str, str], ...] = (
 # Property Callbacks
 # ---------------------------------------------------------------------------
 
+_SUPPRESS_AUTO_SEQ_SYNC = False
+
+
 def _on_smoothing_update(self, context: bpy.types.Context) -> None:
     """Re-apply live smoothing to baked audio F-Curves when the slider moves."""
     if context is None or getattr(context, "scene", None) is None:
@@ -63,6 +66,43 @@ def _on_smoothing_update(self, context: bpy.types.Context) -> None:
     from . import audio_engine
 
     audio_engine.apply_smoothing_to_controller(context.scene)
+
+
+def _on_audio_filepath_update(self, context: bpy.types.Context) -> None:
+    """Automatically set up the chosen audio track in the Video Sequencer when enabled."""
+    if _SUPPRESS_AUTO_SEQ_SYNC:
+        return
+    if context is None or getattr(context, "scene", None) is None:
+        return
+    if not getattr(self, "sync_to_sequencer", False):
+        return
+    raw_path = getattr(self, "audio_filepath", "").strip()
+    if not raw_path:
+        return
+    from . import audio_engine
+
+    try:
+        audio_engine.setup_sequencer_from_settings(context.scene, raw_path)
+    except (FileNotFoundError, ValueError, RuntimeError):
+        pass
+
+
+def _on_sequencer_strip_update(self, context: bpy.types.Context) -> None:
+    """Sync live Sequencer volume, waveform, and RAM cache toggles to BeatSync_Audio strip."""
+    if context is None or getattr(context, "scene", None) is None:
+        return
+    from . import compat
+
+    strip = compat.find_beatsync_audio_strip(context.scene)
+    if strip is None:
+        return
+    if hasattr(strip, "volume"):
+        strip.volume = max(0.0, float(self.sequencer_volume))
+    if hasattr(strip, "show_waveform"):
+        strip.show_waveform = bool(self.sequencer_show_waveform)
+    sound_data = getattr(strip, "sound", None)
+    if sound_data is not None and hasattr(sound_data, "use_memory_cache"):
+        sound_data.use_memory_cache = bool(self.sequencer_use_cache)
 
 
 def _tag_object_dependents(obj: bpy.types.Object) -> None:
@@ -263,15 +303,85 @@ class BeatSyncSceneSettings(bpy.types.PropertyGroup):
 
     audio_filepath: StringProperty(
         name="Audio Track",
-        description="Audio file (.mp3, .wav, .ogg, .flac) to analyze and bake",
+        description="Audio file (.mp3, .wav, .ogg, .flac) to analyze and auto-setup in the Video Sequencer",
         default="",
         subtype="FILE_PATH",
+        update=_on_audio_filepath_update,
     )
 
     sync_to_sequencer: BoolProperty(
-        name="Sync to Timeline Audio",
-        description="Load the audio track into the Video Sequencer at frame start and enable scrubbing",
+        name="Auto-Setup in Sequencer",
+        description=(
+            "Automatically load the selected audio track into the Video Sequencer, "
+            "display waveform, unmute audio, enable scrubbing, and AV-sync playback"
+        ),
         default=True,
+        update=_on_audio_filepath_update,
+    )
+
+    match_frame_range: BoolProperty(
+        name="Match Timeline Length",
+        description="Automatically set the scene's End Frame to match the full audio track duration",
+        default=True,
+    )
+
+    sequencer_volume: FloatProperty(
+        name="Volume",
+        description="Live playback volume of the BeatSync_Audio strip in the Video Sequencer",
+        default=1.0,
+        min=0.0,
+        max=2.0,
+        soft_min=0.0,
+        soft_max=1.5,
+        subtype="FACTOR",
+        update=_on_sequencer_strip_update,
+    )
+
+    sequencer_show_waveform: BoolProperty(
+        name="Show Waveform",
+        description="Display the audio waveform on the BeatSync_Audio strip in the Video Sequencer",
+        default=True,
+        update=_on_sequencer_strip_update,
+    )
+
+    sequencer_use_cache: BoolProperty(
+        name="Cache Audio in RAM",
+        description="Cache decoded audio in memory for responsive viewport scrubbing",
+        default=True,
+        update=_on_sequencer_strip_update,
+    )
+
+    sequencer_channel: IntProperty(
+        name="Channel",
+        description="Target VSE channel (0 automatically chooses the first empty channel)",
+        default=0,
+        min=0,
+        max=128,
+    )
+
+    sequencer_use_custom_start: BoolProperty(
+        name="Custom Start Frame",
+        description="Place the audio strip at a custom start frame instead of the scene Start Frame",
+        default=False,
+    )
+
+    sequencer_start_frame: IntProperty(
+        name="Start Frame",
+        description="Custom starting frame for the BeatSync_Audio strip in the Video Sequencer",
+        default=1,
+        min=0,
+    )
+
+    sequencer_configure_render_audio: BoolProperty(
+        name="Auto-Enable Render Audio (AAC)",
+        description="Automatically set FFmpeg audio codec to AAC when rendering video with Audio Codec set to None",
+        default=True,
+    )
+
+    show_sequencer_options: BoolProperty(
+        name="Sequencer Setup Options",
+        description="Show Video Sequencer channel, start frame, waveform, cache, and render audio options",
+        default=False,
     )
 
     smoothing: FloatProperty(

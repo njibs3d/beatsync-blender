@@ -717,12 +717,45 @@ def remove_beatsync_audio_strip(scene: bpy.types.Scene) -> int:
     return removed
 
 
-def sync_audio_to_sequencer(scene: bpy.types.Scene, filepath: str):
-    """Load ``filepath`` into the scene's Video Sequencer at ``frame_start``.
+def find_beatsync_audio_strip(scene: bpy.types.Scene | None):
+    """Return the active ``BeatSync_Audio`` VSE sound strip if present, else ``None``."""
+    if scene is None:
+        return None
+    seq_editor = getattr(scene, "sequence_editor", None)
+    if seq_editor is None:
+        return None
+    strips = get_sequencer_strips(seq_editor)
+    if strips is None:
+        return None
+    for strip in strips:
+        if strip.name == AUDIO_STRIP_NAME or strip.name.startswith(f"{AUDIO_STRIP_NAME}."):
+            return strip
+    return None
 
-    Ensures ``scene.sequence_editor`` exists, removes any previous
-    ``BeatSync_Audio`` strip, adds the new sound strip on an unoccupied channel,
-    and enables ``scene.use_audio_scrub`` and ``AUDIO_SYNC`` playback.
+
+def sync_audio_to_sequencer(
+    scene: bpy.types.Scene,
+    filepath: str,
+    *,
+    frame_start: int | None = None,
+    channel: int = 0,
+    volume: float = 1.0,
+    show_waveform: bool = True,
+    use_memory_cache: bool = True,
+    match_frame_range: bool = True,
+    configure_render_audio: bool = True,
+):
+    """Automatically configure ``filepath`` in the scene's Video Sequencer.
+
+    - Creates ``scene.sequence_editor`` if missing
+    - Removes any previous ``BeatSync_Audio`` strip cleanly
+    - Places the new sound strip at ``frame_start`` (defaults to ``scene.frame_start``)
+      on the requested channel (or the first unoccupied channel when ``channel <= 0``)
+    - Configures strip volume, waveform display, and RAM caching for smooth scrubbing
+    - Unmutes scene audio (``scene.use_audio = False``), enables ``scene.use_audio_scrub``,
+      sets ``scene.sync_mode = 'AUDIO_SYNC'``, and enables ``scene.render.use_sequencer``
+    - Optionally matches ``scene.frame_end`` to the audio strip's full duration
+    - Optionally enables ``AAC`` audio codec if rendering to FFmpeg with audio codec ``NONE``
     """
     abs_path = bpy.path.abspath(filepath)
     if not abs_path or not os.path.isfile(abs_path):
@@ -738,25 +771,66 @@ def sync_audio_to_sequencer(scene: bpy.types.Scene, filepath: str):
 
     remove_beatsync_audio_strip(scene)
 
-    # Pick channel 1 if free, otherwise the next available channel above existing strips
-    used_channels = {getattr(s, "channel", 1) for s in strips}
-    channel = 1
-    while channel in used_channels:
-        channel += 1
+    target_channel = int(channel)
+    if target_channel <= 0:
+        used_channels = {getattr(s, "channel", 1) for s in strips}
+        target_channel = 1
+        while target_channel in used_channels:
+            target_channel += 1
+
+    start_frame = int(scene.frame_start if frame_start is None else frame_start)
 
     sound_strip = strips.new_sound(
         name=AUDIO_STRIP_NAME,
         filepath=abs_path,
-        channel=channel,
-        frame_start=int(scene.frame_start),
+        channel=target_channel,
+        frame_start=start_frame,
     )
 
+    if hasattr(sound_strip, "volume"):
+        sound_strip.volume = max(0.0, float(volume))
+
+    if hasattr(sound_strip, "show_waveform"):
+        sound_strip.show_waveform = bool(show_waveform)
+
+    sound_data = getattr(sound_strip, "sound", None)
+    if sound_data is not None and hasattr(sound_data, "use_memory_cache"):
+        sound_data.use_memory_cache = bool(use_memory_cache)
+
+    # Ensure viewport playback audio is unmuted, scrubbable, and AV-synced
+    if hasattr(scene, "use_audio"):
+        scene.use_audio = False  # In Blender, scene.use_audio=True means Muted
     scene.use_audio_scrub = True
     if hasattr(scene, "sync_mode"):
         try:
             scene.sync_mode = "AUDIO_SYNC"
         except (TypeError, ValueError):
             pass
+
+    render = getattr(scene, "render", None)
+    if render is not None:
+        if hasattr(render, "use_sequencer"):
+            render.use_sequencer = True
+        if configure_render_audio:
+            img_settings = getattr(render, "image_settings", None)
+            ffmpeg = getattr(render, "ffmpeg", None)
+            if (
+                img_settings is not None
+                and ffmpeg is not None
+                and getattr(img_settings, "file_format", "") == "FFMPEG"
+                and getattr(ffmpeg, "audio_codec", "NONE") == "NONE"
+            ):
+                try:
+                    ffmpeg.audio_codec = "AAC"
+                except (TypeError, ValueError, AttributeError):
+                    pass
+
+    if match_frame_range:
+        final_end = getattr(sound_strip, "frame_final_end", None)
+        if final_end is not None:
+            end_frame = int(round(final_end)) - 1
+            if end_frame >= start_frame:
+                scene.frame_end = end_frame
 
     return sound_strip
 
